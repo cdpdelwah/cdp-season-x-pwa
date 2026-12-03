@@ -2615,7 +2615,7 @@
             }
             const gwTitleEl = document.getElementById("gw-title");
             if (gwTitleEl) {
-                gwTitleEl.innerText = gwTitleEl.innerText.replace(/^[🔴🟢]/, data.gw_is_live ? "🟢" : "🔴");
+                gwTitleEl.innerText = gwTitleEl.innerText.replace(/^(?:🔴|🟢|\uFFFD|[\uD800-\uDFFF])+\s*/, (data.gw_is_live ? "🟢 " : "🔴 "));
             }
             const cupLiveSubBtn = document.getElementById("cup-sub-live");
             if (cupLiveSubBtn) {
