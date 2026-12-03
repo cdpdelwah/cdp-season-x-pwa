@@ -1840,7 +1840,7 @@ def _clean_goal_min(raw_clock):
     s = re.sub(r"'00\b", "'", s)
     s = re.sub(r"\s*\+\s*", "+", s).replace("'+", "+")
     m = re.search(r"(\d+(?:\+\d+)?)", s)
-    return f"{m.group(1)}'" if m else ""
+    return re.sub(r"^0+(?=\d)", "", f"{m.group(1)}'") if m else ""
 
 def _match_scorer_to_fpl_eid(scorer_name, club_elems, priority_eids=None):
     s_norm = _norm_goal_str(scorer_name)
@@ -2047,24 +2047,8 @@ def get_epl_scores(gw: str = "0", force: int = 0):
             status_color = "#cbd5e1"
 
         def get_club_stat_entries(ident, team_id, side_key=None):
-            if not is_started:
-                return []
-            if side_key in ("h", "a"):
-                for st_block in (f.get("stats") or []):
-                    if isinstance(st_block, dict) and st_block.get("identifier") == ident:
-                        side_items = st_block.get(side_key) or []
-                        if side_items:
-                            fx_entries = []
-                            for item in side_items:
-                                eid = safe_int(item.get("element"))
-                                val = safe_int(item.get("value", 0))
-                                if eid and val > 0:
-                                    elem_obj = element_lookup.get(eid, {})
-                                    fx_entries.append((eid, elem_obj.get("web_name", "Unknown"), val))
-                            return sorted(fx_entries, key=lambda x: (-x[2], x[1].lower()))
-
             out_entries = []
-            if not live_elements:
+            if not is_started or not live_elements:
                 return out_entries
             for elem_str_id, e_data in live_elements.items():
                 if not isinstance(e_data, dict):
