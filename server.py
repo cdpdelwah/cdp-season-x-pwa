@@ -1823,6 +1823,167 @@ def fetch_epl_match_lineup(f_obj, home_short, away_short, live_elements, element
 
     return {"has_lineups": False}
 
+_GOAL_CHAR_FOLD = str.maketrans({
+    "ø": "o", "ö": "o", "ð": "d", "đ": "d", "ł": "l", "ß": "ss", "æ": "ae", "œ": "oe", "þ": "th"
+})
+
+def _norm_goal_str(s):
+    import unicodedata
+    low = str(s or "").lower().translate(_GOAL_CHAR_FOLD)
+    decomposed = "".join(c for c in unicodedata.normalize("NFD", low) if unicodedata.category(c) != "Mn")
+    return re.sub(r"[^a-z0-9\s]", " ", decomposed).strip()
+
+def _clean_goal_min(raw_clock):
+    s = str(raw_clock or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"'00\b", "'", s)
+    s = re.sub(r"\s*\+\s*", "+", s).replace("'+", "+")
+    m = re.search(r"(\d+(?:\+\d+)?)", s)
+    return f"{m.group(1)}'" if m else ""
+
+def _match_scorer_to_fpl_eid(scorer_name, club_elems, priority_eids=None):
+    s_norm = _norm_goal_str(scorer_name)
+    if not s_norm:
+        return None
+    s_words = [w for w in s_norm.split() if w]
+    s_last = s_words[-1] if s_words else ""
+    s_first = s_words[0] if s_words else ""
+
+    best_eid = None
+    best_score = 0
+    for eid, raw_elem in club_elems:
+        wn = _norm_goal_str(raw_elem.get("web_name", ""))
+        fn1 = _norm_goal_str(raw_elem.get("first_name", ""))
+        fn2 = _norm_goal_str(raw_elem.get("second_name", ""))
+        full_n = f"{fn1} {fn2}".strip()
+        rev_n = f"{fn2} {fn1}".strip()
+        wn_words = [w for w in wn.split() if w]
+        fn2_words = [w for w in fn2.split() if w]
+        wn_last = wn_words[-1] if wn_words else ""
+        fn2_last = fn2_words[-1] if fn2_words else ""
+
+        score = 0
+        if (full_n and full_n == s_norm) or (rev_n and rev_n == s_norm):
+            score = 100
+        elif wn and wn == s_norm:
+            score = 96
+        elif fn2 and fn2 == s_norm:
+            score = 94
+        elif s_last and (s_last == wn or s_last == wn_last or s_last == fn2_last):
+            if s_first and fn1 and (s_first == fn1 or s_first[0] == fn1[0]):
+                score = 92
+            elif len(s_words) == 1:
+                score = 88
+            else:
+                score = 76
+        elif fn2 and len(fn2) >= 3 and fn2 in s_words:
+            score = 86
+        elif s_last and s_last in fn2_words and len(s_last) >= 4:
+            score = 84 if (s_first and fn1 and s_first[0] == fn1[0]) else 72
+        elif wn and len(wn) >= 4 and wn in s_words and (len(s_words) == 1 or wn != s_first):
+            score = 68
+
+        if score >= 65 and priority_eids and eid in priority_eids:
+            score += 5
+
+        if score > best_score:
+            best_score = score
+            best_eid = eid
+
+    return best_eid if best_score >= 65 else None
+
+@ttl_cache(45)
+def get_espn_scoreboard_by_dates(date_range_str: str):
+    if not date_range_str:
+        return get_espn_scoreboard()
+    try:
+        url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard?dates={date_range_str}&limit=50"
+        sb_resp = requests.get(url, timeout=3.0)
+        if sb_resp.status_code == 200:
+            return sb_resp.json().get("events", [])
+    except Exception:
+        pass
+    return get_espn_scoreboard()
+
+def _extract_fixture_goal_minutes(h_short, a_short, h_id, a_id, event_num, espn_events, element_lookup, h_goal_eids, a_goal_eids):
+    h_club_elems = [(eid, el) for eid, el in element_lookup.items() if el.get("team") == h_id]
+    a_club_elems = [(eid, el) for eid, el in element_lookup.items() if el.get("team") == a_id]
+    mins_by_eid = {}
+
+    # 1. Primary: ESPN Scoreboard competition details (covers live & historical GWs in 1 call)
+    for ev in (espn_events or []):
+        comps = ev.get("competitions", [])
+        if not comps:
+            continue
+        comp = comps[0]
+        competitors = comp.get("competitors", [])
+        home_comp = next((c for c in competitors if c.get("homeAway") == "home"), {})
+        away_comp = next((c for c in competitors if c.get("homeAway") == "away"), {})
+        if _team_matches_code(h_short, home_comp.get("team", {})) and _team_matches_code(a_short, away_comp.get("team", {})):
+            h_espn_tid = str(home_comp.get("team", {}).get("id", ""))
+            a_espn_tid = str(away_comp.get("team", {}).get("id", ""))
+            for det in (comp.get("details") or []):
+                is_goal = bool(det.get("scoringPlay")) or ("goal" in str(det.get("type", {}).get("text", "")).lower())
+                if not is_goal or bool(det.get("ownGoal", False)):
+                    continue
+                min_lbl = _clean_goal_min((det.get("clock") or {}).get("displayValue", ""))
+                athletes = det.get("athletesInvolved") or []
+                if not min_lbl or not athletes:
+                    continue
+                a_info = athletes[0] if isinstance(athletes[0], dict) else {}
+                raw_name = a_info.get("displayName") or a_info.get("fullName") or a_info.get("shortName") or ""
+                det_tid = str((det.get("team") or {}).get("id", ""))
+                if det_tid == h_espn_tid:
+                    m_eid = _match_scorer_to_fpl_eid(raw_name, h_club_elems, h_goal_eids)
+                elif det_tid == a_espn_tid:
+                    m_eid = _match_scorer_to_fpl_eid(raw_name, a_club_elems, a_goal_eids)
+                else:
+                    m_eid = _match_scorer_to_fpl_eid(raw_name, h_club_elems + a_club_elems, h_goal_eids | a_goal_eids)
+                if m_eid and min_lbl not in mins_by_eid.setdefault(m_eid, []):
+                    mins_by_eid[m_eid].append(min_lbl)
+            break
+
+    if mins_by_eid:
+        return mins_by_eid
+
+    # 2. Fallback: Premier League PulseLive fixture events
+    pulse_id = get_pulse_fixture_id(h_short, a_short, event_num)
+    if pulse_id:
+        p_data = fetch_pulse_fixture_details(pulse_id)
+        if isinstance(p_data, dict):
+            person_names = {}
+            for tl in (p_data.get("teamLists") or []):
+                for p in (tl.get("lineup") or []) + (tl.get("substitutes") or []):
+                    pid = p.get("id")
+                    disp = (p.get("name") or {}).get("display")
+                    if pid and disp:
+                        person_names[int(float(pid))] = str(disp)
+            p_teams = p_data.get("teams") or []
+            h_pulse_tid = safe_int(((p_teams[0] if len(p_teams) > 0 else {}).get("team") or {}).get("id"))
+            a_pulse_tid = safe_int(((p_teams[1] if len(p_teams) > 1 else {}).get("team") or {}).get("id"))
+            for ev in (p_data.get("events") or []):
+                ev_type = str(ev.get("type", "")).upper()
+                if ev_type not in ("G", "P"):
+                    continue
+                pid = safe_int(ev.get("personId"))
+                raw_name = person_names.get(pid, "")
+                raw_clk = (ev.get("clock") or {}).get("label") or (ev.get("time") or {}).get("label") or ""
+                min_lbl = _clean_goal_min(raw_clk)
+                if not raw_name or not min_lbl:
+                    continue
+                ev_tid = safe_int(ev.get("teamId"))
+                if ev_tid == h_pulse_tid:
+                    m_eid = _match_scorer_to_fpl_eid(raw_name, h_club_elems, h_goal_eids)
+                elif ev_tid == a_pulse_tid:
+                    m_eid = _match_scorer_to_fpl_eid(raw_name, a_club_elems, a_goal_eids)
+                else:
+                    m_eid = _match_scorer_to_fpl_eid(raw_name, h_club_elems + a_club_elems, h_goal_eids | a_goal_eids)
+                if m_eid and min_lbl not in mins_by_eid.setdefault(m_eid, []):
+                    mins_by_eid[m_eid].append(min_lbl)
+
+    return mins_by_eid
+
 @app.get("/api/epl_scores")
 def get_epl_scores(gw: str = "0", force: int = 0):
     try:
@@ -1832,7 +1993,7 @@ def get_epl_scores(gw: str = "0", force: int = 0):
 
     if force == 1:
         for k in list(_MEMORY_CACHE.keys()):
-            if k[0] in ("cached_epl_fixtures", "cached_live_event", "cached_all_fixtures"):
+            if k[0] in ("cached_epl_fixtures", "cached_live_event", "cached_all_fixtures", "get_espn_scoreboard_by_dates"):
                 _MEMORY_CACHE.pop(k, None)
 
     static_data = cached_fpl_static()
@@ -1848,8 +2009,19 @@ def get_epl_scores(gw: str = "0", force: int = 0):
     live_event_data = cached_live_event(selected_gw)
     live_elements = live_event_data.get("elements", {}) if live_event_data else {}
 
-    if selected_gw == detected_gw:
-        get_espn_scoreboard()
+    ko_dates = []
+    for fx in fixtures:
+        if fx.get("kickoff_time"):
+            try:
+                ko_dates.append(pd.to_datetime(fx["kickoff_time"]))
+            except Exception:
+                pass
+    if ko_dates:
+        d_start = (min(ko_dates) - pd.Timedelta(days=1)).strftime("%Y%m%d")
+        d_end = (max(ko_dates) + pd.Timedelta(days=1)).strftime("%Y%m%d")
+        espn_gw_events = get_espn_scoreboard_by_dates(f"{d_start}-{d_end}")
+    else:
+        espn_gw_events = get_espn_scoreboard() if selected_gw == detected_gw else []
 
     def process_epl_fixture(f):
         h_id, a_id = f.get("team_h"), f.get("team_a")
@@ -1874,9 +2046,25 @@ def get_epl_scores(gw: str = "0", force: int = 0):
                 status_text = ko[11:16] if ko else "Upcoming"
             status_color = "#cbd5e1"
 
-        def get_club_stat_entries(ident, team_id):
+        def get_club_stat_entries(ident, team_id, side_key=None):
+            if not is_started:
+                return []
+            if side_key in ("h", "a"):
+                for st_block in (f.get("stats") or []):
+                    if isinstance(st_block, dict) and st_block.get("identifier") == ident:
+                        side_items = st_block.get(side_key) or []
+                        if side_items:
+                            fx_entries = []
+                            for item in side_items:
+                                eid = safe_int(item.get("element"))
+                                val = safe_int(item.get("value", 0))
+                                if eid and val > 0:
+                                    elem_obj = element_lookup.get(eid, {})
+                                    fx_entries.append((eid, elem_obj.get("web_name", "Unknown"), val))
+                            return sorted(fx_entries, key=lambda x: (-x[2], x[1].lower()))
+
             out_entries = []
-            if not is_started or not live_elements:
+            if not live_elements:
                 return out_entries
             for elem_str_id, e_data in live_elements.items():
                 if not isinstance(e_data, dict):
@@ -1889,8 +2077,8 @@ def get_epl_scores(gw: str = "0", force: int = 0):
                 if elem_obj.get("team") == team_id:
                     val = safe_int(e_data.get("stats", {}).get(ident, 0))
                     if val > 0:
-                        out_entries.append((elem_obj.get("web_name", "Unknown"), val))
-            return sorted(out_entries, key=lambda x: (-x[1], x[0].lower()))
+                        out_entries.append((eid, elem_obj.get("web_name", "Unknown"), val))
+            return sorted(out_entries, key=lambda x: (-x[2], x[1].lower()))
 
         def resolve_defcon_achieved(team_id):
             achieved = []
@@ -1910,14 +2098,24 @@ def get_epl_scores(gw: str = "0", force: int = 0):
                     pass
             return achieved
 
+        h_goals_raw = get_club_stat_entries("goals_scored", h_id, "h")
+        a_goals_raw = get_club_stat_entries("goals_scored", a_id, "a")
+        goal_mins_map = {}
+        if is_started and (h_goals_raw or a_goals_raw):
+            goal_mins_map = _extract_fixture_goal_minutes(
+                h_short, a_short, h_id, a_id, selected_gw, espn_gw_events, element_lookup,
+                {eid for eid, _, _ in h_goals_raw},
+                {eid for eid, _, _ in a_goals_raw}
+            )
+
         def build_side_events(side, team_id, opp_score):
             lines = []
-            goals = get_club_stat_entries("goals_scored", team_id)
-            assists = get_club_stat_entries("assists", team_id)
-            saves = get_club_stat_entries("saves", team_id)
-            og = get_club_stat_entries("own_goals", team_id)
-            pmiss = get_club_stat_entries("penalties_missed", team_id)
-            psaved = get_club_stat_entries("penalties_saved", team_id)
+            goals = h_goals_raw if side == "h" else a_goals_raw
+            assists = get_club_stat_entries("assists", team_id, side)
+            saves = get_club_stat_entries("saves", team_id, side)
+            og = get_club_stat_entries("own_goals", team_id, side)
+            pmiss = get_club_stat_entries("penalties_missed", team_id, side)
+            psaved = get_club_stat_entries("penalties_saved", team_id, side)
             dc_hit = resolve_defcon_achieved(team_id)
 
             cs_players = []
@@ -1930,14 +2128,22 @@ def get_epl_scores(gw: str = "0", force: int = 0):
                     except Exception:
                         pass
 
-            if goals: lines.append("⚽ <b>Goals:</b> " + ", ".join([f"{n} ({v})" if v > 1 else n for n, v in goals]))
-            if assists: lines.append("🎯 <b>Assists:</b> " + ", ".join([f"{n} ({v})" if v > 1 else n for n, v in assists]))
+            if goals:
+                fmt_goals = []
+                for eid, n, v in goals:
+                    g_mins = goal_mins_map.get(eid, [])
+                    if g_mins:
+                        fmt_goals.append(f"{n} ({', '.join(g_mins)})")
+                    else:
+                        fmt_goals.append(f"{n} ({v})" if v > 1 else n)
+                lines.append("⚽ <b>Goals:</b> " + ", ".join(fmt_goals))
+            if assists: lines.append("🎯 <b>Assists:</b> " + ", ".join([f"{n} ({v})" if v > 1 else n for _, n, v in assists]))
             if dc_hit: lines.append("<span style='color:#22c55e;'>🔰 <b>DEFCON (+2 pts):</b> " + ", ".join(dc_hit) + "</span>")
             if cs_players: lines.append("🛡️ <b>Clean Sheets:</b> " + ", ".join(cs_players))
-            if saves: lines.append("🧤 <b>Saves:</b> " + ", ".join([f"{n} ({v} saves)" for n, v in saves]))
-            if og: lines.append("<span style='color:#ef4444;'>🛑 <b>Own Goals:</b> " + ", ".join([f"{n} ({v})" if v > 1 else n for n, v in og]) + "</span>")
-            if pmiss: lines.append("<span style='color:#ef4444;'>❌ <b>Penalties Missed:</b> " + ", ".join([f"{n} ({v})" if v > 1 else n for n, v in pmiss]) + "</span>")
-            if psaved: lines.append("<span style='color:#22c55e;'>🧤 <b>Penalties Saved:</b> " + ", ".join([f"{n} ({v})" if v > 1 else n for n, v in psaved]) + "</span>")
+            if saves: lines.append("🧤 <b>Saves:</b> " + ", ".join([f"{n} ({v} saves)" for _, n, v in saves]))
+            if og: lines.append("<span style='color:#ef4444;'>🛑 <b>Own Goals:</b> " + ", ".join([f"{n} ({v})" if v > 1 else n for _, n, v in og]) + "</span>")
+            if pmiss: lines.append("<span style='color:#ef4444;'>❌ <b>Penalties Missed:</b> " + ", ".join([f"{n} ({v})" if v > 1 else n for _, n, v in pmiss]) + "</span>")
+            if psaved: lines.append("<span style='color:#22c55e;'>🧤 <b>Penalties Saved:</b> " + ", ".join([f"{n} ({v})" if v > 1 else n for _, n, v in psaved]) + "</span>")
             return lines
 
         # BPS Ranking (Directly from Draft live_elements)
