@@ -578,8 +578,12 @@ def full_evaluate_lineup(picks_list, live_elements, element_lookup, club_minutes
         for b_cand in bench:
             if b_cand["Pos"] == "GKP" or b_cand["id"] in used_bench_ids or b_cand["State"] == "DNP":
                 continue
-            cur_form = [s["Pos"] for s in starters if s["sub_action"] != "Subbed Off" and s["id"] != dnp_s["id"]] + [b_cand["Pos"]]
-            if cur_form.count("DEF") >= 3 and cur_form.count("MID") >= 2 and cur_form.count("FWD") >= 1:
+            cur_form = (
+                [s["Pos"] for s in starters if s["Pos"] != "GKP" and s["sub_action"] != "Subbed Off" and s["id"] != dnp_s["id"]]
+                + [b["Pos"] for b in bench if b["Pos"] != "GKP" and b["sub_action"] == "Subbed On"]
+                + [b_cand["Pos"]]
+            )
+            if 3 <= cur_form.count("DEF") <= 5 and 2 <= cur_form.count("MID") <= 5 and 1 <= cur_form.count("FWD") <= 3:
                 dnp_s["sub_action"] = "Subbed Off"
                 dnp_s["bench_slot"] = b_cand["pick_pos"]
                 b_cand["sub_action"] = "Subbed On"

@@ -324,8 +324,12 @@ def evaluate_lineup(picks_list, live_elements, element_lookup, club_minutes, pos
             
     for dnp in [s for s in starters if s["Pos"] != "GKP" and s["State"] == "DNP"]:
         for b in [b for b in bench if b["Pos"] != "GKP" and b["id"] not in used_bench and b["State"] != "DNP"]:
-            cur = [s["Pos"] for s in starters if s["sub_action"] != "Subbed Off" and s["id"] != dnp["id"]] + [b["Pos"]]
-            if cur.count("DEF") >= 3 and cur.count("MID") >= 2 and cur.count("FWD") >= 1:
+            cur = (
+                [s["Pos"] for s in starters if s["Pos"] != "GKP" and s["sub_action"] != "Subbed Off" and s["id"] != dnp["id"]]
+                + [x["Pos"] for x in bench if x["Pos"] != "GKP" and x["sub_action"] == "Subbed On"]
+                + [b["Pos"]]
+            )
+            if 3 <= cur.count("DEF") <= 5 and 2 <= cur.count("MID") <= 5 and 1 <= cur.count("FWD") <= 3:
                 dnp["sub_action"], b["sub_action"] = "Subbed Off", "Subbed On"; used_bench.add(b["id"]); break
 
     active = [s for s in starters if s["sub_action"] != "Subbed Off"] + [b for b in bench if b["sub_action"] == "Subbed On"]
